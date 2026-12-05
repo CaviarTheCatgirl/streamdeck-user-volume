@@ -25,8 +25,15 @@ type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string
 
 type PressAction = "mute" | "reset" | "none";
 
+export type Person = { id: string; name?: string; avatar?: string; username?: string; };
+
 export type Settings = {
+    /** The first person (kept for older settings and older Vencord plugins). */
     userId?: string;
+    /** Everyone on this button, in priority order (1.2.0). Discord shows whoever is in your call. */
+    userIds?: string[];
+    /** Names / avatars for the settings page (written by it, not used here). */
+    people?: Person[];
     /** cached for the offline image */
     userName?: string;
     context?: Context;
@@ -55,7 +62,7 @@ export type Settings = {
     dialDetent?: boolean;
 };
 
-const DEFAULTS: Required<Omit<Settings, "userId" | "userName">> = {
+const DEFAULTS: Required<Omit<Settings, "userId" | "userIds" | "people" | "userName">> = {
     context: "default",
     showName: false,
     tapAction: "mute",
@@ -82,10 +89,19 @@ const num = (v: unknown, lo: number, hi: number, d: number) => {
 };
 const pick = <T extends string>(v: unknown, allowed: readonly T[], d: T): T => (allowed.includes(v as T) ? v as T : d);
 const PRESS = ["mute", "reset", "none"] as const;
+const ID_RE = /^\d{15,22}$/;
+const MAX_PEOPLE = 8;
+
+function idsOf(s: Settings): string[] {
+    const raw = Array.isArray(s.userIds) && s.userIds.length ? s.userIds : [s.userId];
+    return [...new Set(raw.filter((v): v is string => typeof v === "string" && ID_RE.test(v)))].slice(0, MAX_PEOPLE);
+}
 
 function resolve(s: Settings) {
+    const userIds = idsOf(s);
     return {
-        userId: typeof s.userId === "string" && /^\d{15,22}$/.test(s.userId) ? s.userId : null,
+        userIds,
+        userId: userIds[0] ?? null,
         userName: typeof s.userName === "string" ? s.userName : undefined,
         context: pick(s.context, ["default", "stream"] as const, DEFAULTS.context),
         showName: typeof s.showName === "boolean" ? s.showName : DEFAULTS.showName,
@@ -188,8 +204,9 @@ export class UserVolumeAction extends SingletonAction<Settings> {
             if (!inst) return;
             inst.state = ev.state;
             if (ev.image) inst.image = ev.image;
-            // Remember the name for the offline image.
-            if (ev.state?.known && ev.state.name && ev.state.name !== inst.s.userName) {
+            // Remember the name for the offline image (the first person's; with several people the
+            // shown one changes with your call, and that shouldn't rewrite the settings each time).
+            if (ev.state?.known && ev.state.name && ev.state.userId === inst.s.userId && ev.state.name !== inst.s.userName) {
                 inst.raw = { ...inst.raw, userName: ev.state.name };
                 inst.s = resolve(inst.raw);
                 inst.action.setSettings(inst.raw).catch(() => { });
@@ -247,7 +264,7 @@ export class UserVolumeAction extends SingletonAction<Settings> {
     }
 
     private lastKey(inst: Inst): string {
-        return `${inst.s.userId}|${inst.s.context}|${inst.s.showName}|${inst.dial ? "dial" : "key"}`;
+        return `${inst.s.userIds.join(",")}|${inst.s.context}|${inst.s.showName}|${inst.dial ? "dial" : "key"}`;
     }
 
     private remember(inst: Inst): void {
@@ -270,9 +287,10 @@ export class UserVolumeAction extends SingletonAction<Settings> {
     override onDidReceiveSettings(ev: DidReceiveSettingsEvent<Settings>): void {
         const inst = this.insts.get(ev.action.id);
         if (!inst) return;
-        const userChanged = (ev.payload.settings?.userId ?? null) !== (inst.raw.userId ?? null);
+        const before = inst.s.userIds.join(",");
         inst.raw = ev.payload.settings ?? {};
         inst.s = resolve(inst.raw);
+        const userChanged = inst.s.userIds.join(",") !== before;
         if (userChanged) {
             inst.state = null;
             inst.image = null;
@@ -283,7 +301,7 @@ export class UserVolumeAction extends SingletonAction<Settings> {
     private applySettings(inst: Inst, now = false): void {
         const s = inst.s;
         if (s.userId) {
-            bridge.setView({ id: inst.id, userId: s.userId, context: s.context, kind: inst.dial ? "strip" : "key", look: { showName: s.showName } });
+            bridge.setView({ id: inst.id, userId: s.userId, userIds: s.userIds, context: s.context, kind: inst.dial ? "strip" : "key", look: { showName: s.showName } });
         } else {
             bridge.removeView(inst.id);
         }
@@ -334,6 +352,12 @@ export class UserVolumeAction extends SingletonAction<Settings> {
 
     // ── commands ────────────────────────────────────────────────────────────
 
+    /** The person the button shows right now (several people: whoever Discord picked). */
+    private target(inst: Inst): string | null {
+        const shown = inst.state?.userId;
+        return shown && inst.s.userIds.includes(shown) ? shown : inst.s.userId;
+    }
+
     private usable(inst: Inst): boolean {
         if (!inst.s.userId || bridge.status !== "online") {
             inst.action.showAlert().catch(() => { });
@@ -350,10 +374,11 @@ export class UserVolumeAction extends SingletonAction<Settings> {
 
     private async press(inst: Inst, what: PressAction): Promise<void> {
         if (what === "none" || !this.usable(inst)) return;
-        const { userId, context } = inst.s;
+        const { userIds, context } = inst.s;
+        const userId = this.target(inst)!;
         try {
-            if (what === "mute") await bridge.mute(userId!, context);
-            else await bridge.set(userId!, context, 100);
+            if (what === "mute") await bridge.mute(userId, context, "toggle", userIds);
+            else await bridge.set(userId, context, 100, userIds);
         } catch (e) {
             this.fail(inst, e);
         }
@@ -373,7 +398,7 @@ export class UserVolumeAction extends SingletonAction<Settings> {
         inst.inflight = true;
         let r: VolumeResult | null = null;
         try {
-            r = await bridge.adjust(inst.s.userId, inst.s.context, delta, inst.detent ? DETENT : undefined);
+            r = await bridge.adjust(this.target(inst)!, inst.s.context, delta, inst.detent ? DETENT : undefined, inst.s.userIds);
         } catch (e) {
             inst.pending = 0;
             this.stopRamp(inst);
@@ -563,16 +588,19 @@ export class UserVolumeAction extends SingletonAction<Settings> {
 
     // ── property inspector ──────────────────────────────────────────────────
 
-    override onPropertyInspectorDidAppear(_ev: PropertyInspectorDidAppearEvent<Settings>): void {
-        void this.sendStatus();
+    override onPropertyInspectorDidAppear(ev: PropertyInspectorDidAppearEvent<Settings>): void {
+        void this.sendStatus(ev.action.id);
     }
 
-    private async sendStatus(): Promise<void> {
+    /** `active`: who this button shows right now (the settings page marks them "Now"). */
+    private async sendStatus(actionId?: string): Promise<void> {
+        const inst = actionId ? this.insts.get(actionId) : undefined;
         await streamDeck.ui.sendToPropertyInspector({
             type: "status",
             status: bridge.status,
             port: bridge.port,
-            info: (bridge.info ?? null) as JsonValue
+            info: (bridge.info ?? null) as JsonValue,
+            active: inst ? this.target(inst) : null
         });
     }
 
@@ -582,7 +610,7 @@ export class UserVolumeAction extends SingletonAction<Settings> {
         try {
             switch (msg.type) {
                 case "status":
-                    return await this.sendStatus();
+                    return await this.sendStatus(ev.action.id);
                 case "suggestions": {
                     const data = await bridge.request("GET", "/suggestions");
                     return await reply({ type: "suggestions", ok: true, data });
@@ -614,11 +642,11 @@ export class UserVolumeAction extends SingletonAction<Settings> {
                     const g = await streamDeck.settings.getGlobalSettings<{ port?: number; }>();
                     await streamDeck.settings.setGlobalSettings({ ...g, port });
                     bridge.setPort(port);
-                    return await this.sendStatus();
+                    return await this.sendStatus(ev.action.id);
                 }
                 case "reconnect":
                     bridge.reconnectNow();
-                    return await this.sendStatus();
+                    return await this.sendStatus(ev.action.id);
             }
         } catch (e) {
             await reply({ type: msg.type ?? "error", ok: false, error: String((e as Error)?.message ?? e) });

@@ -74,17 +74,30 @@
     button.danger:hover:not(:disabled) { background: var(--red); border-color: var(--red); }
     button.danger.armed { background: var(--red); border-color: var(--red); }
     button:disabled { opacity: .45; cursor: default; }
+    .people { display: flex; flex-direction: column; gap: 4px; }
+    .people .person { padding: 7px 8px; gap: 8px; }
+    .people .av { width: 32px; height: 32px; font-size: 12px; }
+    .people .name { font-size: 13px; }
+    .person .tools { display: flex; gap: 3px; flex: none; }
+    .person .tools button { width: 24px; height: 24px; padding: 0; line-height: 22px; text-align: center; }
+    .person .tools button.rm:hover { color: #fff; background: var(--red); border-color: var(--red); }
+    .person.active { box-shadow: inset 0 0 0 1px var(--green); }
+    .chip.now { background: var(--green); color: #fff; }
+    .chip.prio { background: #4a4a4a; color: var(--dim); }
+    .addrow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+    .addrow .hint { flex: 1; margin: 0; }
+    .warn { color: var(--amber); }
     details summary { cursor: pointer; color: var(--dim); margin-top: 16px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
 </style>
 </head>
 <body>
     <div class="status"><span class="dot" id="dot"></span><span class="txt" id="statusTxt">Connecting…</span><button id="retry" title="Reconnect">↻</button></div>
 
-    <h3>Person</h3>
-    <div class="person" id="person">
-        <div class="av" id="pAv">?</div>
-        <div class="who"><div class="name" id="pName">Nobody picked yet</div><div class="sub" id="pSub">Choose someone below</div></div>
-        <button id="change">Change</button>
+    <h3 id="peopleTitle">Person</h3>
+    <div class="people" id="people"></div>
+    <div class="addrow">
+        <p class="hint" id="peopleHint"></p>
+        <button id="change">+ Add person</button>
     </div>
 
     <div class="picker" id="picker">
@@ -173,7 +186,8 @@
     const ID_RE = /^\d{15,22}$/;
 
     let ws = null, uuid = null, actionUUID = null, settings = {}, controller = "Keypad";
-    let users = [], max = 200, online = false, pickerOpen = false, lookupPending = null;
+    let users = [], max = 200, online = false, pickerOpen = false, lookupPending = null, info = null, active = null;
+    const MAX_PEOPLE = 8;
     // clean-up panel
     let cuOpen = false, cuNote = "", cuEntries = [], cuChecking = 0, cuSel = new Set(), cuTimer = null, cuArmTimer = null, cuBusy = false;
     let forgetArmed = null, forgetArmTimer = null;
@@ -219,6 +233,8 @@
             const was = online;
             online = p.status === "online";
             if (p.info && p.info.max) max = p.info.max;
+            info = p.info || null;
+            if (active !== (p.active || null)) { active = p.active || null; renderPerson(); }
             $("dot").className = "dot " + (online ? "on" : "off");
             $("statusTxt").innerHTML = online
                 ? `Connected to Discord<small>Max volume ${Math.round(max)} %${p.info && p.info.scale === "linear" ? " · linear scale" : ""}</small>`
@@ -258,14 +274,42 @@
         $("pickErr").classList.toggle("hidden", !msg);
     }
 
+    // ── people on this button (1.2.0) ──
+    // settings.people = [{ id, name, avatar, username }] in priority order; userIds / userId and the
+    // first person's userName / userAvatar / userUsername are written alongside, so older plugin
+    // versions keep working with the first person. Several people: the button shows whoever of
+    // them is in your voice call (the higher one if both are).
+    function people() {
+        if (Array.isArray(settings.people) && settings.people.length) return settings.people.filter(p => p && ID_RE.test(p.id));
+        return settings.userId ? [{ id: settings.userId, name: settings.userName || settings.userId, avatar: settings.userAvatar || "", username: settings.userUsername || "" }] : [];
+    }
+    const peopleIds = () => people().map(p => p.id);
+
+    function setPeople(list) {
+        list = list.slice(0, MAX_PEOPLE);
+        settings.people = list;
+        settings.userIds = list.map(p => p.id);
+        const first = list[0];
+        if (first) {
+            settings.userId = first.id;
+            settings.userName = first.name;
+            settings.userAvatar = first.avatar || "";
+            settings.userUsername = first.username || "";
+        } else {
+            for (const k of ["userId", "userIds", "people", "userName", "userAvatar", "userUsername"]) delete settings[k];
+        }
+        save();
+    }
+
     function choose(u) {
         lookupPending = null;
         showErr("");
-        settings.userId = u.id;
-        settings.userName = u.name;
-        settings.userAvatar = u.avatar || "";
-        settings.userUsername = u.username || "";
-        save();
+        const list = people();
+        if (!list.some(p => p.id === u.id)) {
+            if (list.length >= MAX_PEOPLE) return showErr(`At most ${MAX_PEOPLE} people per button.`);
+            list.push({ id: u.id, name: u.name, avatar: u.avatar || "", username: u.username || "" });
+            setPeople(list);
+        }
         if (!users.some(x => x.id === u.id)) users.unshift({ ...u, tags: [] });
         pickerOpen = false;
         $("search").value = "";
@@ -273,17 +317,28 @@
     }
 
     function renderPerson() {
-        const id = settings.userId;
-        const live = users.find(u => u.id === id);
-        const u = live || (id ? { id, name: settings.userName || id, username: settings.userUsername, avatar: settings.userAvatar } : null);
-        $("pAv").outerHTML = u ? avatar(u, "").replace('class="av ', 'id="pAv" class="av ') : '<div class="av" id="pAv">?</div>';
-        $("pName").textContent = u ? u.name : "Nobody picked yet";
-        $("pSub").textContent = u
-            ? [u.username ? "@" + u.username : null, live ? (live.muted ? "muted" : `${live.volume} %`) : null, u.id].filter(Boolean).join(" · ")
-            : "Choose someone below";
-        $("change").classList.toggle("hidden", !id);
-        $("picker").classList.toggle("hidden", !!id && !pickerOpen);
-        $("change").textContent = pickerOpen ? "Done" : "Change";
+        const list = people();
+        const many = list.length > 1;
+        const shownId = active && list.some(p => p.id === active) ? active : null;
+        $("peopleTitle").textContent = many ? `People (${list.length})` : "Person";
+        $("people").innerHTML = list.length ? list.map((p, i) => {
+            const live = users.find(u => u.id === p.id);
+            const u = live ? { ...p, ...live } : p;
+            const chips = (many ? `<span class="chip prio">${i + 1}</span>` : "") + (many && shownId === p.id ? `<span class="chip now" title="The button shows this person right now">Now</span>` : "");
+            const sub = [u.username ? "@" + u.username : null, live ? (live.muted ? "muted" : `${live.volume} %`) : null, live && (live.tags || []).includes("call") ? "in your call" : null].filter(Boolean).join(" · ") || p.id;
+            return `<div class="person ${many && shownId === p.id ? "active" : ""}">${avatar(u, "")}
+                <div class="who"><div class="name">${esc(u.name || p.id)}${chips}</div><div class="sub">${esc(sub)}</div></div>
+                <div class="tools">${i > 0 ? `<button data-up="${i}" title="Higher priority (wins when both are in your call)">▲</button>` : ""}<button class="rm" data-rm="${i}" title="Remove from this button">✕</button></div></div>`;
+        }).join("") : `<div class="person"><div class="av">?</div><div class="who"><div class="name">Nobody picked yet</div><div class="sub">Choose someone below</div></div></div>`;
+        const multiOk = !info || (Array.isArray(info.features) && info.features.includes("multiPerson"));
+        $("peopleHint").innerHTML = !list.length ? ""
+            : many ? (multiOk
+                ? "Shows whoever of them is in your voice call; the higher one if both are. Out of a call it stays on the last one."
+                : `<span class="warn">Several people need UserVolumeDeck 1.2.0 in Discord: until then only the first one is used.</span>`)
+            : "Add more people (e.g. a bot from each server): the button then follows whoever is in your call.";
+        $("change").classList.toggle("hidden", !list.length || (list.length >= MAX_PEOPLE && !pickerOpen));
+        $("picker").classList.toggle("hidden", !!list.length && !pickerOpen);
+        $("change").textContent = pickerOpen ? "Done" : "+ Add person";
     }
 
     function row(u, forget) {
@@ -294,7 +349,7 @@
                 ? `<button class="x armed" data-forget="${esc(u.id)}" title="Click again to reset them to 100 %">Reset?</button>`
                 : `<button class="x" data-forget="${esc(u.id)}" title="Remove from this list (resets them to 100 % and unmutes them)">✕</button>`)
             : "";
-        return `<div class="row ${u.id === settings.userId ? "sel" : ""}" data-id="${esc(u.id)}">${avatar(u, "sm")}
+        return `<div class="row ${peopleIds().includes(u.id) ? "sel" : ""}" data-id="${esc(u.id)}">${avatar(u, "sm")}
             <div class="t"><div class="n">${esc(u.name)}${tags}</div><div class="u">${u.username ? "@" + esc(u.username) : esc(u.id)}</div></div>${vol}${x}</div>`;
     }
 
@@ -376,6 +431,20 @@
         const u = users.find(x => x.id === r.dataset.id);
         if (u) choose(u);
     });
+    $("people").addEventListener("click", e => {
+        const up = e.target.closest("[data-up]"), rm = e.target.closest("[data-rm]");
+        if (!up && !rm) return;
+        const list = people();
+        if (up) {
+            const i = Number(up.dataset.up);
+            if (i > 0 && i < list.length) [list[i - 1], list[i]] = [list[i], list[i - 1]];
+        } else {
+            list.splice(Number(rm.dataset.rm), 1);
+            if (!list.length) pickerOpen = true;
+        }
+        setPeople(list);
+        renderAll();
+    });
     $("change").addEventListener("click", () => {
         pickerOpen = !pickerOpen;
         if (!pickerOpen && cuOpen) openCleanup(false);
@@ -427,7 +496,7 @@
     }
 
     function cleanupRow(e) {
-        const chips = [STATUS_CHIP[e.status] || "", e.id === settings.userId ? `<span class="chip me">This key</span>` : "",
+        const chips = [STATUS_CHIP[e.status] || "", peopleIds().includes(e.id) ? `<span class="chip me">This key</span>` : "",
             e.inCall ? `<span class="chip call">In call</span>` : "", e.friend ? `<span class="chip">Friend</span>` : "", e.dm ? `<span class="chip">DM</span>` : ""].join("");
         const vols = [ctxText(e.contexts.default) && "voice " + ctxText(e.contexts.default), ctxText(e.contexts.stream) && "stream " + ctxText(e.contexts.stream)].filter(Boolean).join(" · ");
         const who = e.username && isGone(e) === false ? "@" + e.username : e.id;

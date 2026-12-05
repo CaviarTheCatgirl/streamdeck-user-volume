@@ -30,11 +30,17 @@ export interface ViewState {
     muted: boolean;
     speaking: boolean;
     inCall: boolean;
+    /** 1.2.0 Vencord plugin: how many people the button has, and which of them this is (0-based). */
+    people?: number;
+    index?: number;
 }
 
 export interface ViewSpec {
     id: string;
+    /** First of `userIds` (what older Vencord plugins read). */
     userId: string;
+    /** Everyone on the button, in priority order: Discord shows whoever is in your call. */
+    userIds: string[];
     context: Context;
     kind: "key" | "strip";
     look: { showName: boolean; };
@@ -270,16 +276,19 @@ class Bridge extends EventEmitter {
         });
     }
 
-    adjust(userId: string, context: Context, delta: number, detent?: number): Promise<VolumeResult> {
-        return this.request("POST", "/adjust", { userId, context, delta, detent });
+    // `userId` = the person the key shows right now; `userIds` = everyone on it. A 1.2.0 Vencord
+    // plugin decides from `userIds` itself (no race with someone joining the call this second);
+    // older ones ignore it and use `userId`.
+    adjust(userId: string, context: Context, delta: number, detent?: number, userIds?: string[]): Promise<VolumeResult> {
+        return this.request("POST", "/adjust", { userId, userIds, context, delta, detent });
     }
 
-    set(userId: string, context: Context, volume: number): Promise<VolumeResult> {
-        return this.request("POST", "/set", { userId, context, volume });
+    set(userId: string, context: Context, volume: number, userIds?: string[]): Promise<VolumeResult> {
+        return this.request("POST", "/set", { userId, userIds, context, volume });
     }
 
-    mute(userId: string, context: Context, mode: "toggle" | "on" | "off" = "toggle"): Promise<VolumeResult> {
-        return this.request("POST", "/mute", { userId, context, mode });
+    mute(userId: string, context: Context, mode: "toggle" | "on" | "off" = "toggle", userIds?: string[]): Promise<VolumeResult> {
+        return this.request("POST", "/mute", { userId, userIds, context, mode });
     }
 }
 

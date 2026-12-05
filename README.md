@@ -13,6 +13,10 @@ This is the **Stream Deck side**. It needs the [Vencord User Volume Deck](https:
 
 ![Stream Deck + touch strip](docs/dial.png)
 
+## Several people on one button (1.2.0)
+
+Give a button more than one person, for example the music bot of each server you use. The button shows and controls **whoever of them is in your current voice call**. If several are, the one higher in the list wins. Outside a call it stays on the one it showed last. In the Stream Deck settings use **+ Add person**, ▲ to change the order and ✕ to remove. This needs UserVolumeDeck **1.2.0** in Discord and the Stream Deck plugin **1.3.0**. With an older Discord side, only the first person is used.
+
 ## Features
 
 - 🧑 **One person per key / dial**: put your friends side by side and balance them in seconds
